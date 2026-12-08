@@ -26,6 +26,7 @@
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "rclcpp/callback_group.hpp"
 #include "rclcpp/clock.hpp"
+#include "nav2_shared_tf_buffer/shared_buffer.hpp"
 #include "rclcpp/node_interfaces/node_parameters_interface.hpp"
 #include "rclcpp/node_interfaces/node_topics_interface.hpp"
 #include "rclcpp/time.hpp"
@@ -71,15 +72,24 @@ public:
     const NodeT & node, bool activate_listener = true, bool spin_thread = true,
     rclcpp::CallbackGroup::SharedPtr callback_group = nullptr, bool use_internal_node = false)
   : clock_(node ? node->get_clock() : nullptr),
-    spin_thread_(spin_thread)
+    spin_thread_(spin_thread),
+    callback_group_(callback_group)
   {
     if (!node) {
       throw std::invalid_argument("TransformManager requires a non-null node");
     }
-    buffer_ = std::make_shared<tf2_ros::Buffer>(clock_);
     auto base = node->get_node_base_interface();
     parameters_ = node->get_node_parameters_interface();
     topics_ = node->get_node_topics_interface();
+    if (activate_listener && spin_thread && nav2_shared_tf_buffer::enabled()) {
+      buffer_ = nav2_shared_tf_buffer::acquire(
+        base->get_context(), clock_->ros_time_is_active(), topics_->resolve_topic_name("/clock"));
+      if (buffer_) {
+        uses_shared_buffer_ = true;
+        return;
+      }
+    }
+    buffer_ = std::make_shared<tf2_ros::Buffer>(clock_);
 #if RCLCPP_VERSION_GTE(30, 0, 0)
     auto timer_interface = std::make_shared<tf2_ros::CreateTimerROS>(*node, callback_group);
 #else
@@ -108,8 +118,10 @@ public:
 
   ~TransformManager()
   {
-    listener_.reset();
-    buffer_->setUsingDedicatedThread(false);
+    if (!uses_shared_buffer_) {
+      listener_.reset();
+      buffer_->setUsingDedicatedThread(false);
+    }
   }
 
   TransformManager(const TransformManager &) = delete;
@@ -149,6 +161,10 @@ public:
   {
     return buffer_;
   }
+
+  [[nodiscard]] bool usesSharedBuffer() const {return uses_shared_buffer_;}
+
+  [[nodiscard]] rclcpp::CallbackGroup::SharedPtr getCallbackGroup() const {return callback_group_;}
 
   /**
    * @brief Convert a stamped transform to the equivalent stamped pose.
@@ -532,6 +548,8 @@ private:
   rclcpp::Clock::SharedPtr clock_;
   tf2_ros::Buffer::SharedPtr buffer_;
   bool spin_thread_{true};
+  bool uses_shared_buffer_{false};
+  rclcpp::CallbackGroup::SharedPtr callback_group_;
   rclcpp::node_interfaces::NodeParametersInterface::SharedPtr parameters_;
   rclcpp::node_interfaces::NodeTopicsInterface::SharedPtr topics_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> broadcaster_;

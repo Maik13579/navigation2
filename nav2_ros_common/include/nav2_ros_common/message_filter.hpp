@@ -15,12 +15,16 @@
 #ifndef NAV2_ROS_COMMON__MESSAGE_FILTER_HPP_
 #define NAV2_ROS_COMMON__MESSAGE_FILTER_HPP_
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 
+#include "rclcpp/create_timer.hpp"
 #include "rclcpp/version.h"
 #include "nav2_ros_common/tf_manager.hpp"
+#include "nav2_ros_common/detail/message_filter_buffer.hpp"
 
 #include "tf2/time.hpp"
 #include "tf2_ros/message_filter.hpp"
@@ -32,10 +36,30 @@ namespace nav2
  * @brief Nav2 type wrapper for tf2_ros::MessageFilter
  */
 template<typename MessageT>
-struct MessageFilter : tf2_ros::MessageFilter<MessageT>
+struct MessageFilter : tf2_ros::MessageFilter<MessageT, detail::MessageFilterBuffer>
 {
-  using tf2_ros::MessageFilter<MessageT>::MessageFilter;
+  using Base = tf2_ros::MessageFilter<MessageT, detail::MessageFilterBuffer>;
+  using Base::Base;
   using SharedPtr = std::shared_ptr<MessageFilter<MessageT>>;
+
+  void setDispatch(
+    std::shared_ptr<detail::MessageFilterDispatch> dispatch, rclcpp::TimerBase::SharedPtr timer)
+  {
+    dispatch_ = std::move(dispatch);
+    timer_ = std::move(timer);
+  }
+
+  void clear() override
+  {
+    if (dispatch_) {
+      dispatch_->clear();
+    }
+    Base::clear();
+  }
+
+private:
+  std::shared_ptr<detail::MessageFilterDispatch> dispatch_;
+  rclcpp::TimerBase::SharedPtr timer_;
 };
 
 /**
@@ -54,24 +78,53 @@ inline typename nav2::MessageFilter<MessageT>::SharedPtr create_message_filter(
   const std::string & target_frame, uint32_t queue_size,
   const NodeT & node, double tolerance)
 {
-  auto buffer = tf_manager.getRawBuffer();
+  using Filter = nav2::MessageFilter<MessageT>;
+  std::shared_ptr<detail::MessageFilterDispatch> dispatch;
+  if (tf_manager.usesSharedBuffer()) {
+    dispatch = std::make_shared<detail::MessageFilterDispatch>(
+      2 * static_cast<std::size_t>(queue_size ? queue_size : 50));
+  }
+  auto buffer = std::make_shared<detail::MessageFilterBuffer>(tf_manager.getRawBuffer(), dispatch);
   // The buffer must outlive the TF message filter's base destructor.
-  auto delete_filter = [buffer](nav2::MessageFilter<MessageT> * filter) mutable {
+  auto delete_filter = [buffer, dispatch](Filter * filter) mutable {
+      if (dispatch) {
+        dispatch->clear();
+      }
       delete filter;
       buffer.reset();
     };
 #if RCLCPP_VERSION_GTE(30, 0, 0)
-  return typename nav2::MessageFilter<MessageT>::SharedPtr(
-    new nav2::MessageFilter<MessageT>(
-      sub, *buffer, target_frame, queue_size, *node,
+  auto filter = typename Filter::SharedPtr(
+    new Filter(
+      *buffer, target_frame, queue_size, *node,
       tf2::durationFromSec(tolerance)), delete_filter);
 #else
-  return typename nav2::MessageFilter<MessageT>::SharedPtr(
-    new nav2::MessageFilter<MessageT>(
-      sub, *buffer, target_frame, queue_size,
+  auto filter = typename Filter::SharedPtr(
+    new Filter(
+      *buffer, target_frame, queue_size,
       node->get_node_logging_interface(), node->get_node_clock_interface(),
       tf2::durationFromSec(tolerance)), delete_filter);
 #endif
+  if (dispatch) {
+    // Keep the filter alive for the entire completion, including the consumer's callback.
+    auto timer = rclcpp::create_wall_timer(
+      std::chrono::nanoseconds(1),
+      [weak_filter = std::weak_ptr<Filter>(filter), dispatch]() {
+        if (auto active = weak_filter.lock()) {
+          auto [callback, overflow] = dispatch->take();
+          if (overflow) {
+            active->clear();
+          } else if (callback) {
+            callback();
+          }
+        }
+      }, tf_manager.getCallbackGroup(), node->get_node_base_interface().get(),
+      node->get_node_timers_interface().get(), false);
+    dispatch->setTimer(timer);
+    filter->setDispatch(dispatch, timer);
+  }
+  filter->connectInput(sub);
+  return filter;
 }
 
 }  // namespace nav2

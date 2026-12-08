@@ -12,11 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <memory>
+#include <optional>
+#include <string>
+#include <thread>
 
 #include "gtest/gtest.h"
 #include "nav2_ros_common/lifecycle_node.hpp"
 #include "nav2_ros_common/message_filter.hpp"
+#include "rcutils/env.h"
 #include "sensor_msgs/msg/laser_scan.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 
@@ -73,6 +80,86 @@ TEST(MessageFilterTest, BufferSurvivesUntilLastFilterIsDestroyed)
   EXPECT_FALSE(weak_buffer.expired());
   cloud_filter.reset();
   EXPECT_TRUE(weak_buffer.expired());
+}
+
+class SharedTfTest : public ::testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    const char * value = std::getenv("NAV2_USE_SHARED_TF_BUFFER");
+    if (value) {
+      saved_ = value;
+    }
+    ASSERT_TRUE(rcutils_set_env("NAV2_USE_SHARED_TF_BUFFER", "true"));
+  }
+
+  void TearDown() override
+  {
+    EXPECT_TRUE(rcutils_set_env("NAV2_USE_SHARED_TF_BUFFER", saved_ ? saved_->c_str() : nullptr));
+  }
+
+  std::optional<std::string> saved_;
+};
+
+TEST_F(SharedTfTest, SharesReceptionAndDispatchesPendingScanOnConsumerExecutor)
+{
+  using namespace std::chrono_literals;
+  auto node = std::make_shared<nav2::LifecycleNode>("shared_tf_scan_test");
+  auto group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+  auto manager = nav2::create_transform_manager(node, true, true, group);
+  auto other = nav2::create_transform_manager(node);
+  ASSERT_TRUE(manager->usesSharedBuffer());
+  ASSERT_EQ(manager->getRawBuffer(), other->getRawBuffer());
+  EXPECT_FALSE(nav2::create_transform_manager(node, false)->usesSharedBuffer());
+
+  message_filters::SimpleFilter<sensor_msgs::msg::LaserScan> input;
+  auto filter = nav2::create_message_filter<sensor_msgs::msg::LaserScan>(
+    input, *manager, "odom", 10, node, 2.0);
+  std::atomic<bool> delivered{false};
+  std::thread::id callback_thread;
+  filter->registerCallback([&](sensor_msgs::msg::LaserScan::ConstSharedPtr) {
+      callback_thread = std::this_thread::get_id();
+      delivered = true;
+    });
+  auto scan = std::make_shared<sensor_msgs::msg::LaserScan>();
+  scan->header.frame_id = "shared_tf_sensor";
+  scan->header.stamp = node->now();
+  filter->add(scan);
+
+  geometry_msgs::msg::TransformStamped tf;
+  tf.header.stamp = scan->header.stamp;
+  tf.header.frame_id = "odom";
+  tf.child_frame_id = scan->header.frame_id;
+  tf.transform.rotation.w = 1.0;
+  std::thread producer([&]() {
+      EXPECT_TRUE(other->getRawBuffer()->setTransform(tf, "test", true));
+    });
+  producer.join();
+  EXPECT_FALSE(delivered.load());
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_callback_group(group, node->get_node_base_interface());
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (!delivered.load() && std::chrono::steady_clock::now() < deadline) {
+    executor.spin_once(10ms);
+  }
+  EXPECT_TRUE(delivered.load());
+  EXPECT_EQ(callback_thread, std::this_thread::get_id());
+
+  // A ready completion queued before cleanup must not run after the filter is gone.
+  auto pending = std::make_shared<sensor_msgs::msg::LaserScan>(*scan);
+  pending->header.frame_id = "shared_tf_pending_sensor";
+  filter->add(pending);
+  tf.child_frame_id = pending->header.frame_id;
+  delivered = false;
+  ASSERT_TRUE(other->getRawBuffer()->setTransform(tf, "test", true));
+  manager.reset();
+  filter.reset();
+  executor.spin_some();
+  EXPECT_FALSE(delivered.load());
+  EXPECT_TRUE(other->getRawBuffer()->isUsingDedicatedThread());
+  EXPECT_TRUE(other->getRawBuffer()->canTransform("odom", tf.child_frame_id, tf2::TimePointZero));
 }
 
 int main(int argc, char ** argv)

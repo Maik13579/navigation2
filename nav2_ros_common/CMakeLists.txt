@@ -9,6 +9,7 @@ find_package(geometry_msgs REQUIRED)
 find_package(lifecycle_msgs REQUIRED)
 find_package(nav2_common REQUIRED)
 find_package(nav2_msgs REQUIRED)
+find_package(nav2_shared_tf_buffer REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(map_msgs REQUIRED)
 find_package(rcl_interfaces REQUIRED)
@@ -35,6 +36,7 @@ target_include_directories(${PROJECT_NAME}
 target_link_libraries(${PROJECT_NAME} INTERFACE
   geometry_msgs::geometry_msgs
   nav2_msgs::nav2_msgs
+  nav2_shared_tf_buffer::nav2_shared_tf_buffer
   nav_msgs::nav_msgs
   map_msgs::map_msgs
   pluginlib::pluginlib
@@ -76,6 +78,7 @@ ament_export_dependencies(
   bondcpp
   geometry_msgs
   nav2_msgs
+  nav2_shared_tf_buffer
   nav_msgs
   map_msgs
   rclcpp

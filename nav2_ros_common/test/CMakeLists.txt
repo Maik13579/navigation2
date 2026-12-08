@@ -1,6 +1,9 @@
 find_package(std_srvs REQUIRED)
 find_package(test_msgs REQUIRED)
 
+# Several tests include the common headers directly instead of linking the interface target.
+link_libraries(nav2_shared_tf_buffer::nav2_shared_tf_buffer)
+
 nav2_add_gtest(test_tf_manager test_tf_manager.cpp)
 target_link_libraries(test_tf_manager ${PROJECT_NAME})
 
