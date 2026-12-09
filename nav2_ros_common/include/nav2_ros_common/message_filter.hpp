@@ -43,22 +43,30 @@ struct MessageFilter : tf2_ros::MessageFilter<MessageT, detail::MessageFilterBuf
   using SharedPtr = std::shared_ptr<MessageFilter<MessageT>>;
 
   void setDispatch(
-    std::shared_ptr<detail::MessageFilterDispatch> dispatch, rclcpp::TimerBase::SharedPtr timer)
+    detail::MessageFilterBuffer & buffer, rclcpp::TimerBase::SharedPtr timer)
   {
-    dispatch_ = std::move(dispatch);
+    dispatch_buffer_ = &buffer;
     timer_ = std::move(timer);
   }
 
   void clear() override
   {
-    if (dispatch_) {
-      dispatch_->clear();
+    if (dispatch_buffer_) {
+      dispatch_buffer_->clearWaits();
     }
     Base::clear();
   }
 
+  void setQueueSize(uint32_t queue_size) override
+  {
+    Base::setQueueSize(queue_size);
+    if (dispatch_buffer_) {
+      dispatch_buffer_->setDispatchCapacity(2 * static_cast<std::size_t>(queue_size));
+    }
+  }
+
 private:
-  std::shared_ptr<detail::MessageFilterDispatch> dispatch_;
+  detail::MessageFilterBuffer * dispatch_buffer_{nullptr};
   rclcpp::TimerBase::SharedPtr timer_;
 };
 
@@ -82,14 +90,12 @@ inline typename nav2::MessageFilter<MessageT>::SharedPtr create_message_filter(
   std::shared_ptr<detail::MessageFilterDispatch> dispatch;
   if (tf_manager.usesSharedBuffer()) {
     dispatch = std::make_shared<detail::MessageFilterDispatch>(
-      2 * static_cast<std::size_t>(queue_size ? queue_size : 50));
+      2 * static_cast<std::size_t>(queue_size));
   }
   auto buffer = std::make_shared<detail::MessageFilterBuffer>(tf_manager.getRawBuffer(), dispatch);
   // The buffer must outlive the TF message filter's base destructor.
-  auto delete_filter = [buffer, dispatch](Filter * filter) mutable {
-      if (dispatch) {
-        dispatch->clear();
-      }
+  auto delete_filter = [buffer](Filter * filter) mutable {
+      buffer->clearWaits();
       delete filter;
       buffer.reset();
     };
@@ -111,17 +117,14 @@ inline typename nav2::MessageFilter<MessageT>::SharedPtr create_message_filter(
       std::chrono::nanoseconds(1),
       [weak_filter = std::weak_ptr<Filter>(filter), dispatch]() {
         if (auto active = weak_filter.lock()) {
-          auto [callback, overflow] = dispatch->take();
-          if (overflow) {
-            active->clear();
-          } else if (callback) {
+          if (auto callback = dispatch->take()) {
             callback();
           }
         }
       }, tf_manager.getCallbackGroup(), node->get_node_base_interface().get(),
       node->get_node_timers_interface().get(), false);
     dispatch->setTimer(timer);
-    filter->setDispatch(dispatch, timer);
+    filter->setDispatch(*buffer, timer);
   }
   filter->connectInput(sub);
   return filter;

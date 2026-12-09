@@ -12,4 +12,4 @@ The shared listener uses `/tf` and `/tf_static` by default. For namespaced bring
 
 The helper takes its clock mode and resolved `/clock` topic from the first consumer. Consumers with a different context, clock mode, or clock topic get a private buffer. Configure simulation time before lifecycle startup. Each Nav2 manager continues to publish transforms through its own node.
 
-The library keeps a weak reference to the shared receiver. The last buffer reference releases the listener, timers, and helper node. In shared mode, Nav2 message filters deliver TF completions on the consumer's executor and clear their queued completions when reset. On queue overflow the filter discards pending observations and resumes with new input.
+The library keeps a weak reference to the shared receiver. The last buffer reference releases the listener, timers, and helper node. In shared mode, Nav2 message filters deliver TF completions on the consumer's executor and clear their queued completions when reset. When a completion queue is full, the filter drops its oldest entry and keeps the new one.

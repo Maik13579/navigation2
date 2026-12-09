@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "nav2_ros_common/lifecycle_node.hpp"
@@ -160,6 +161,63 @@ TEST_F(SharedTfTest, SharesReceptionAndDispatchesPendingScanOnConsumerExecutor)
   EXPECT_FALSE(delivered.load());
   EXPECT_TRUE(other->getRawBuffer()->isUsingDedicatedThread());
   EXPECT_TRUE(other->getRawBuffer()->canTransform("odom", tf.child_frame_id, tf2::TimePointZero));
+}
+
+TEST_F(SharedTfTest, KeepsNewestScansWhenCompletionQueueFills)
+{
+  using namespace std::chrono_literals;
+  auto node = std::make_shared<nav2::LifecycleNode>("shared_tf_queue_test");
+  auto manager = nav2::create_transform_manager(node);
+  ASSERT_TRUE(manager->usesSharedBuffer());
+
+  using Scan = sensor_msgs::msg::LaserScan;
+  message_filters::SimpleFilter<Scan> input;
+  auto filter = nav2::create_message_filter<Scan>(input, *manager, "odom", 2, node, 2.0);
+  std::vector<std::string> delivered;
+  filter->registerCallback([&](Scan::ConstSharedPtr scan) {
+      delivered.push_back(scan->header.frame_id);
+    });
+
+  // Resolve more scans than fit in the dispatch queue while the consumer is idle.
+  for (int i = 0; i < 8; ++i) {
+    auto scan = std::make_shared<Scan>();
+    scan->header.frame_id = "queue_sensor_" + std::to_string(i);
+    scan->header.stamp = node->now();
+    filter->add(scan);
+    geometry_msgs::msg::TransformStamped tf;
+    tf.header = scan->header;
+    tf.header.frame_id = "odom";
+    tf.child_frame_id = scan->header.frame_id;
+    tf.transform.rotation.w = 1.0;
+    ASSERT_TRUE(manager->getRawBuffer()->setTransform(tf, "test", true));
+  }
+  ASSERT_TRUE(delivered.empty());
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node->get_node_base_interface());
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (delivered.size() < 2 && std::chrono::steady_clock::now() < deadline) {
+    executor.spin_once(10ms);
+  }
+  EXPECT_EQ(delivered, (std::vector<std::string>{"queue_sensor_6", "queue_sensor_7"}));
+}
+
+TEST(MessageFilterTest, CompletionQueueEvictsOnlyItsOldestEntry)
+{
+  using namespace std::chrono_literals;
+  auto node = std::make_shared<rclcpp::Node>("message_filter_queue_test");
+  auto timer = node->create_wall_timer(1s, []() {});
+  nav2::detail::MessageFilterDispatch dispatch(2);
+  dispatch.setTimer(timer);
+  std::vector<int> delivered;
+  for (int i = 0; i < 3; ++i) {
+    dispatch.enqueue(dispatch.beginWait(), [&, i]() {delivered.push_back(i);});
+  }
+  while (auto callback = dispatch.take()) {
+    callback();
+  }
+  EXPECT_EQ(delivered, (std::vector<int>{1, 2}));
+  EXPECT_TRUE(timer->is_canceled());
 }
 
 int main(int argc, char ** argv)
